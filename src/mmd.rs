@@ -354,11 +354,11 @@ impl PooledFenwickPlan {
             let mut total = 0.0;
             for term in &self.terms_per_dim[0] {
                 let mut prefix_g = 0.0;
-                for i in 0..self.n_total {
+                for (i, pt) in self.scaled.iter().enumerate() {
                     if !include(i) {
                         continue;
                     }
-                    let (f_m, g_m) = term.eval_minus(self.scaled[i][0]);
+                    let (f_m, g_m) = term.eval_minus(pt[0]);
                     total += f_m * prefix_g;
                     prefix_g += g_m;
                 }
