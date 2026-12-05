@@ -21,4 +21,4 @@ __all__ = [
     "pca_mmd_test",
     "permutation_test",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

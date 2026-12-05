@@ -3,7 +3,7 @@
 //!
 //! Reference: Choi, Pandey, & Sarkar (2026), arXiv:2612.05470.
 
-use crate::fenwick::CompressedFenwick;
+use crate::fenwick::{CompressedFenwick, MultiChannelFenwick};
 use crate::kernels::{ProductKernel, PsTerm1D};
 
 /// Error type for invalid inputs.
@@ -182,17 +182,17 @@ fn cartesian_tuples(counts: &[usize]) -> Vec<Vec<usize>> {
 }
 
 /// Precomputed workspace over a pooled sample `Z` sorted by coordinate 0,
-/// enabling zero-allocation sweeps over any subset mask (for fast permutations).
+/// enabling zero-allocation, zero-transcendental sweeps over any subset mask (for fast permutations).
 struct PooledFenwickPlan {
     n_total: usize,
     dim: usize,
-    /// Scaled and centered coordinates in sorted dim-0 order: `scaled[i][l]`.
-    scaled: Vec<Vec<f64>>,
-    /// For each dimension `l`, the 1D PS terms.
-    terms_per_dim: Vec<Vec<PsTerm1D>>,
-    /// Cartesian product of term indices across dimensions.
-    term_tuples: Vec<Vec<usize>>,
-    /// Per-orthant (`0..(1 << (d - 1))`) precomputed auxiliary ranks, query bounds, and tree.
+    channels: usize,
+    /// For `dim == 1`: precomputed `(f_1d, g_1d)` laid out as `i * channels + c`.
+    f_1d: Vec<f64>,
+    g_1d: Vec<f64>,
+    /// Reusable scratch buffer for `dim == 1` prefix sums or `dim >= 2` multi-channel queries.
+    scratch: Vec<f64>,
+    /// Per-orthant (`0..(1 << (d - 1))`) precomputed auxiliary ranks, query bounds, factor tables, and tree.
     orthants: Vec<OrthantPlan>,
     /// True if max exponent would overflow `f64`, triggering safe exact fallback.
     overflow_fallback: bool,
@@ -200,15 +200,22 @@ struct PooledFenwickPlan {
     raw_sorted: Vec<Vec<f64>>,
 }
 
+enum OrthantTree {
+    Scalar(CompressedFenwick),
+    Multi(MultiChannelFenwick),
+}
+
 struct OrthantPlan {
-    /// Bitmask of `s_l == +` for `l = 1..d` (bit `l - 1` is 1 iff `s_l == +`).
-    sign_mask: usize,
     /// Auxiliary ranks `rho[i]` of length `d - 1` for each point `i = 0..n_total`.
     rho: Vec<Vec<usize>>,
     /// Query bounds `bound[i]` of length `d - 1` for each point `i = 0..n_total`.
     bound: Vec<Vec<usize>>,
-    /// Prebuilt compressed `(d - 1)`-dimensional Fenwick tree over `rho`.
-    tree: CompressedFenwick,
+    /// Precomputed `f_s(z_i)` for all `channels`, laid out as `i * channels + c`.
+    f_table: Vec<f64>,
+    /// Precomputed `g_s(z_i)` for all `channels`, laid out as `i * channels + c`.
+    g_table: Vec<f64>,
+    /// Prebuilt compressed `(d - 1)`-dimensional Fenwick tree (scalar for R=1, multi-channel for R>1).
+    tree: OrthantTree,
 }
 
 impl PooledFenwickPlan {
@@ -244,6 +251,7 @@ impl PooledFenwickPlan {
             kernel.factors.iter().map(|f| f.ps_terms()).collect();
         let term_counts: Vec<usize> = terms_per_dim.iter().map(Vec::len).collect();
         let term_tuples = cartesian_tuples(&term_counts);
+        let channels = term_tuples.len();
 
         // Check overflow safety: max_exp = max_rate * (max_half_span / bandwidth)
         let mut overflow_fallback = false;
@@ -276,8 +284,46 @@ impl PooledFenwickPlan {
             scaled.push(sp);
         }
 
+        let mut f_1d = Vec::new();
+        let mut g_1d = Vec::new();
         let mut orthants = Vec::new();
-        if dim >= 2 && !overflow_fallback {
+
+        if !overflow_fallback && dim == 1 {
+            f_1d = Vec::with_capacity(n_total * channels);
+            g_1d = Vec::with_capacity(n_total * channels);
+            for pt in &scaled {
+                let x0 = pt[0];
+                for term in &terms_per_dim[0] {
+                    let (fm, gm) = term.eval_minus(x0);
+                    f_1d.push(fm);
+                    g_1d.push(gm);
+                }
+            }
+        } else if !overflow_fallback && dim >= 2 {
+            // Precompute 1D factor evaluations ONCE per point, dimension, and sign
+            // minus_1d[l][i][t] = (f_minus, g_minus), plus_1d[l][i][t] = (f_plus, g_plus)
+            let mut minus_1d: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(dim);
+            let mut plus_1d: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(dim);
+            for (l, terms) in terms_per_dim.iter().enumerate() {
+                let mut m_col = Vec::with_capacity(n_total);
+                let mut p_col = Vec::with_capacity(n_total);
+                for pt in &scaled {
+                    let xl = pt[l];
+                    let mut m_terms = Vec::with_capacity(terms.len());
+                    let mut p_terms = Vec::with_capacity(if l == 0 { 0 } else { terms.len() });
+                    for term in terms {
+                        m_terms.push(term.eval_minus(xl));
+                        if l > 0 {
+                            p_terms.push(term.eval_plus(xl));
+                        }
+                    }
+                    m_col.push(m_terms);
+                    p_col.push(p_terms);
+                }
+                minus_1d.push(m_col);
+                plus_1d.push(p_col);
+            }
+
             // Compute tie-preserving ranks along coordinates 1..dim
             let mut ranks_per_dim: Vec<Vec<usize>> = Vec::with_capacity(dim - 1);
             for l in 1..dim {
@@ -308,11 +354,38 @@ impl PooledFenwickPlan {
                     rho.push(r_vec);
                     bound.push(b_vec);
                 }
-                let tree = CompressedFenwick::build(&rho, dim - 1);
+
+                // Precompute orthant factor tables (flat n_total * channels)
+                let mut f_table = Vec::with_capacity(n_total * channels);
+                let mut g_table = Vec::with_capacity(n_total * channels);
+                for i in 0..n_total {
+                    for tuple in &term_tuples {
+                        let (mut f_val, mut g_val) = minus_1d[0][i][tuple[0]];
+                        for l in 1..dim {
+                            let is_plus = ((sign_mask >> (l - 1)) & 1) == 1;
+                            let (fl, gl) = if is_plus {
+                                plus_1d[l][i][tuple[l]]
+                            } else {
+                                minus_1d[l][i][tuple[l]]
+                            };
+                            f_val *= fl;
+                            g_val *= gl;
+                        }
+                        f_table.push(f_val);
+                        g_table.push(g_val);
+                    }
+                }
+
+                let tree = if channels == 1 {
+                    OrthantTree::Scalar(CompressedFenwick::build(&rho, dim - 1))
+                } else {
+                    OrthantTree::Multi(MultiChannelFenwick::build(&rho, dim - 1, channels))
+                };
                 orthants.push(OrthantPlan {
-                    sign_mask,
                     rho,
                     bound,
+                    f_table,
+                    g_table,
                     tree,
                 });
             }
@@ -322,9 +395,10 @@ impl PooledFenwickPlan {
             Self {
                 n_total,
                 dim,
-                scaled,
-                terms_per_dim,
-                term_tuples,
+                channels,
+                f_1d,
+                g_1d,
+                scratch: vec![0.0; channels],
                 orthants,
                 overflow_fallback,
                 raw_sorted,
@@ -350,17 +424,35 @@ impl PooledFenwickPlan {
             return sum;
         }
 
+        let c = self.channels;
         if self.dim == 1 {
             let mut total = 0.0;
-            for term in &self.terms_per_dim[0] {
+            if c == 1 {
                 let mut prefix_g = 0.0;
-                for (i, pt) in self.scaled.iter().enumerate() {
+                for i in 0..self.n_total {
                     if !include(i) {
                         continue;
                     }
-                    let (f_m, g_m) = term.eval_minus(pt[0]);
-                    total += f_m * prefix_g;
-                    prefix_g += g_m;
+                    total += self.f_1d[i] * prefix_g;
+                    prefix_g += self.g_1d[i];
+                }
+            } else {
+                self.scratch.fill(0.0);
+                for i in 0..self.n_total {
+                    if !include(i) {
+                        continue;
+                    }
+                    let base = i * c;
+                    let f_slice = &self.f_1d[base..base + c];
+                    let g_slice = &self.g_1d[base..base + c];
+                    for ((&fv, &gv), pg) in f_slice
+                        .iter()
+                        .zip(g_slice.iter())
+                        .zip(self.scratch.iter_mut())
+                    {
+                        total += fv * (*pg);
+                        *pg += gv;
+                    }
                 }
             }
             return total;
@@ -368,29 +460,34 @@ impl PooledFenwickPlan {
 
         let mut total = 0.0;
         for orthant in &mut self.orthants {
-            let sign_mask = orthant.sign_mask;
-            for tuple in &self.term_tuples {
-                orthant.tree.reset();
-                for i in 0..self.n_total {
-                    if !include(i) {
-                        continue;
+            match &mut orthant.tree {
+                OrthantTree::Scalar(tree) => {
+                    tree.reset();
+                    for i in 0..self.n_total {
+                        if !include(i) {
+                            continue;
+                        }
+                        let prefix = tree.query(&orthant.bound[i]);
+                        total += orthant.f_table[i] * prefix;
+                        tree.update(&orthant.rho[i], orthant.g_table[i]);
                     }
-                    let x = &self.scaled[i];
-                    // Coordinate 0 always has sign '-' (sorted dim-0 trick)
-                    let (mut f_val, mut g_val) = self.terms_per_dim[0][tuple[0]].eval_minus(x[0]);
-                    for l in 1..self.dim {
-                        let is_plus = ((sign_mask >> (l - 1)) & 1) == 1;
-                        let (fl, gl) = if is_plus {
-                            self.terms_per_dim[l][tuple[l]].eval_plus(x[l])
-                        } else {
-                            self.terms_per_dim[l][tuple[l]].eval_minus(x[l])
-                        };
-                        f_val *= fl;
-                        g_val *= gl;
+                }
+                OrthantTree::Multi(tree) => {
+                    tree.reset();
+                    for i in 0..self.n_total {
+                        if !include(i) {
+                            continue;
+                        }
+                        self.scratch.fill(0.0);
+                        tree.query_add(&orthant.bound[i], &mut self.scratch);
+                        let base = i * c;
+                        let f_slice = &orthant.f_table[base..base + c];
+                        let g_slice = &orthant.g_table[base..base + c];
+                        for (&fv, &pv) in f_slice.iter().zip(self.scratch.iter()) {
+                            total += fv * pv;
+                        }
+                        tree.update(&orthant.rho[i], g_slice);
                     }
-                    let prefix = orthant.tree.query(&orthant.bound[i]);
-                    total += f_val * prefix;
-                    orthant.tree.update(&orthant.rho[i], g_val);
                 }
             }
         }

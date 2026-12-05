@@ -3,7 +3,7 @@
 This file gives coding agents (Claude Code, Cursor, Codex, Antigravity, Copilot) exact instructions for deciding when to use `fenwick-mmd` and how to call it without hallucinating signatures.
 
 ## Identity
-- **Package:** `fenwick-mmd` v0.1.0
+- **Package:** `fenwick-mmd` v0.2.0
 - **Repository:** https://github.com/ARelaxedScholar/fenwick-mmd
 - **Crates.io:** https://crates.io/crates/fenwick-mmd
 - **Docs.rs:** https://docs.rs/fenwick-mmd
@@ -35,7 +35,7 @@ pip install fenwick-mmd
 - `fenwick_mmd.permutation_test`
 
 ## Verified Public Rust API (`use fenwick_mmd::*;`)
-- `pub use fenwick::CompressedFenwick;`
+- `pub use fenwick::{CompressedFenwick, MultiChannelFenwick};`
 - `pub use kernels::{Kernel1D, ProductKernel, PsTerm1D};`
 - `pub use mmd::{
     aggregated_mmd_test, fast_lower_triangular_sum, median_bandwidths, mmd_squared_exact_quadratic,

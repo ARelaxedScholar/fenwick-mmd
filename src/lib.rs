@@ -14,7 +14,7 @@ pub mod mmd;
 #[cfg(feature = "python")]
 mod python;
 
-pub use fenwick::CompressedFenwick;
+pub use fenwick::{CompressedFenwick, MultiChannelFenwick};
 pub use kernels::{Kernel1D, ProductKernel, PsTerm1D};
 pub use mmd::{
     aggregated_mmd_test, fast_lower_triangular_sum, median_bandwidths, mmd_squared_exact_quadratic,
