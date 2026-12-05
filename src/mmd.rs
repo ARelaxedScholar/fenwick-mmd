@@ -740,6 +740,39 @@ fn mmd_from_lower_tri(n: usize, m: usize, k_xx: f64, k_yy: f64, k_zz: f64) -> f6
         - (2.0 / (nf * mf)) * k_xy
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{mmd_from_lower_tri, validate_samples};
+
+    #[kani::proof]
+    fn prove_validate_samples_rejects_all_nonfinite_f64() {
+        let a: f64 = kani::any();
+        let b: f64 = kani::any();
+        let c: f64 = kani::any();
+        let d: f64 = kani::any();
+        let x = vec![vec![a], vec![b]];
+        let y = vec![vec![c], vec![d]];
+        let res = validate_samples(&x, &y, 1);
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() {
+            assert!(res.is_err());
+        } else {
+            assert!(res.is_ok());
+        }
+    }
+
+    #[kani::proof]
+    fn prove_mmd_from_lower_tri_no_panic_all_f64() {
+        let n: usize = kani::any();
+        let m: usize = kani::any();
+        kani::assume((2..=1_000_000).contains(&n));
+        kani::assume((2..=1_000_000).contains(&m));
+        let k_xx: f64 = kani::any();
+        let k_yy: f64 = kani::any();
+        let k_zz: f64 = kani::any();
+        let _ = mmd_from_lower_tri(n, m, k_xx, k_yy, k_zz);
+    }
+}
+
 /// Run the finite-sample level-$\alpha$ sub-quadratic MMD permutation test.
 ///
 /// Pre-builds the compressed Fenwick trees ONCE on the pooled sample $\mathbf{Z} = \mathbf{X} \cup \mathbf{Y}$,

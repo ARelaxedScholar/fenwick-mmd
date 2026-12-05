@@ -44,8 +44,11 @@ Core theorems and invariants verified in **Dafny 4** (zero `assume`, zero `{:axi
 - **Theorem 1** (AOS product kernel uniform error bound $d (U + \delta_0)^{d-1} \delta_{\max}$).
 - **Lemma 1** ($4\delta$ uniform perturbation bound on $\widehat{\mathrm{MMD}}^2$ and exact $8\delta$ permutation-test decision sandwich).
 - Exact algebraic separability of Matérn $\nu = 3/2$ and $\nu = 5/2$.
+- **Bit-exact `bv64` `lowbit` (`t & (0 - t)`) properties:** Proved directly over all non-zero 64-bit bitvectors (`1 <= lb <= t`, exact power of two, Kernighan clear identity `(t - lb) == (t & (t - 1)) < t`, lowest set bit).
+- **Higham IEEE-754 `f64` recursive summation rounding bound:** Under the standard IEEE-754 `(1 + eps)` model (`|eps| <= u = 2^-53`, no overflow), $|\hat{S}_k - S_k| \le ((1 + u)^k - 1)\sum |x_i|$ (giving a logarithmic rounding factor $k \le \lfloor \log_2 N \rfloor + 1$ for Fenwick prefix queries).
+- **Rust Kani harnesses (`#[cfg(kani)]`):** Bit-precise harnesses in `src/fenwick.rs` and `src/mmd.rs` covering `lowbit` for all `usize >= 1`, non-finite `f64` rejection in `validate_samples`, and panic-freedom of `mmd_from_lower_tri` for all IEEE-754 `f64` bit patterns.
 
-**Refinement boundary:** Dafny proofs hold over exact mathematical reals (`real`) and integers (`int`); the Rust implementation executes in IEEE-754 `f64` with `libm` transcendentals and a deterministic seeded PRNG (`Xoshiro256**`).
+**Refinement boundary:** Continuous/analytic bounds hold over exact `real`; bit-twiddling holds over exact `bv64`; finite-precision summation error holds under Higham's IEEE-754 `(1 + eps)` model (absent overflow, which is guarded at runtime); transcendental `exp`/`cos`/`sin` use `libm` and permutations use seeded `Xoshiro256**`.
 
 ## Quickstart
 

@@ -15,6 +15,22 @@ pub fn lowbit(t: usize) -> usize {
     t & t.wrapping_neg()
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::lowbit;
+
+    #[kani::proof]
+    fn prove_lowbit_all_usize() {
+        let t: usize = kani::any();
+        kani::assume(t >= 1);
+        let lb = lowbit(t);
+        assert!(lb >= 1 && lb <= t);
+        assert!(lb.is_power_of_two());
+        assert!(t % lb == 0);
+        assert!(t - lb < t);
+    }
+}
+
 /// Compressed $k$-dimensional Fenwick tree node over integer rank coordinates.
 #[derive(Debug, Clone)]
 pub enum CompressedFenwick {

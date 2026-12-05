@@ -1093,4 +1093,160 @@ module FenwickMmdSpec {
           + (-x) * (lam + (2.0 * lam * lam * y) / 3.0)
           + (x * x) * ((lam * lam) / 3.0))
   {}
+
+  // ============================================================================
+  // 10. Bit-Exact bv64 Lowbit & Higham IEEE-754 f64 Rounding Error Bounds
+  // ============================================================================
+
+  // Exact 64-bit two's-complement formula executed in Rust: `t & t.wrapping_neg()`
+  function LowbitBv64(t: bv64): bv64 {
+    t & (0 - t)
+  }
+
+  // Bit-exact 64-bit two's-complement properties of `t & (0 - t)` (executed in Rust as
+  // `t & t.wrapping_neg()`) proved directly over all non-zero 64-bit bitvectors `bv64`:
+  //   1. 1 <= LowbitBv64(t) <= t
+  //   2. LowbitBv64(t) is an exact power of two: (lb & (lb - 1)) == 0
+  //   3. Clearing it matches Kernighan's identity: (t - lb) == (t & (t - 1)) < t
+  //   4. It is a set bit of t and the lowest set bit of t: (t & lb) == lb && (t & (lb - 1)) == 0
+  lemma LowbitBv64ExactProperties(t: bv64)
+    requires t != 0
+    ensures 1 <= LowbitBv64(t) <= t
+    ensures (LowbitBv64(t) & (LowbitBv64(t) - 1)) == 0
+    ensures (t - LowbitBv64(t)) == (t & (t - 1))
+    ensures (t - LowbitBv64(t)) < t
+    ensures (t & LowbitBv64(t)) == LowbitBv64(t)
+    ensures (t & (LowbitBv64(t) - 1)) == 0
+  {}
+
+  // Higham IEEE-754 binary64 standard rounding model (no overflow/underflow):
+  //   fl(a + b) = (a + b) * (1 + eps), with |eps| <= u (u = 2^-53 for IEEE-754 f64).
+  function FlAdd(a: real, b: real, eps: real): real {
+    (a + b) * (1.0 + eps)
+  }
+
+  function ExactSum(xs: seq<real>, len: nat): real
+    requires len <= |xs|
+  {
+    if len == 0 then 0.0 else ExactSum(xs, len - 1) + xs[len - 1]
+  }
+
+  function AbsSum(xs: seq<real>, len: nat): real
+    requires len <= |xs|
+  {
+    if len == 0 then 0.0 else AbsSum(xs, len - 1) + Abs(xs[len - 1])
+  }
+
+  lemma AbsSumNonNeg(xs: seq<real>, len: nat)
+    requires len <= |xs|
+    ensures AbsSum(xs, len) >= 0.0
+  {
+    if len > 0 {
+      AbsSumNonNeg(xs, len - 1);
+      AbsNonNeg(xs[len - 1]);
+    }
+  }
+
+  lemma ExactSumAbsBound(xs: seq<real>, len: nat)
+    requires len <= |xs|
+    ensures Abs(ExactSum(xs, len)) <= AbsSum(xs, len)
+  {
+    if len == 0 {
+      AbsZero();
+    } else {
+      ExactSumAbsBound(xs, len - 1);
+      AbsTriangle(ExactSum(xs, len - 1), xs[len - 1]);
+    }
+  }
+
+  function RoundedSum(xs: seq<real>, eps: seq<real>, len: nat): real
+    requires len <= |xs| && len <= |eps|
+  {
+    if len == 0 then 0.0
+    else FlAdd(RoundedSum(xs, eps, len - 1), xs[len - 1], eps[len - 1])
+  }
+
+  lemma HighamStepHelper(
+    sHat: real, sExact: real, x: real, e: real,
+    prevAbsSum: real, absX: real, prevPow: real, u: real
+  )
+    requires u >= 0.0 && prevAbsSum >= 0.0 && absX == Abs(x) && prevPow >= 1.0
+    requires Abs(e) <= u
+    requires Abs(sHat - sExact) <= (prevPow - 1.0) * prevAbsSum
+    requires Abs(sExact) <= prevAbsSum
+    ensures Abs(FlAdd(sHat, x, e) - (sExact + x))
+            <= ((1.0 + u) * prevPow - 1.0) * (prevAbsSum + absX)
+  {
+    var d := sHat - sExact;
+    var sNew := sExact + x;
+    var curAbsSum := prevAbsSum + absX;
+    var t1 := d * (1.0 + e);
+    var t2 := sNew * e;
+    assert FlAdd(sHat, x, e) - sNew == t1 + t2;
+    assert Abs(FlAdd(sHat, x, e) - sNew) == Abs(t1 + t2);
+    AbsTriangle(t1, t2);
+
+    // Bound |1 + e| <= 1 + u
+    AbsOne();
+    AbsTriangle(1.0, e);
+    assert Abs(1.0 + e) <= 1.0 + u;
+
+    // Bound |t1| <= (prevPow - 1) * prevAbsSum * (1 + u)
+    var b1 := ((prevPow - 1.0) * prevAbsSum) * (1.0 + u);
+    AbsMulBound(d, 1.0 + e, (prevPow - 1.0) * prevAbsSum, 1.0 + u, t1, b1);
+
+    // Bound |sNew| <= prevAbsSum + absX == curAbsSum
+    AbsTriangle(sExact, x);
+    var b2 := curAbsSum * u;
+    AbsMulBound(sNew, e, curAbsSum, u, t2, b2);
+
+    // Since absX >= 0 and (prevPow - 1) * (1 + u) >= 0:
+    // ((prevPow - 1) * prevAbsSum) * (1 + u) + curAbsSum * u
+    // <= ((prevPow - 1) * curAbsSum) * (1 + u) + curAbsSum * u
+    // == ((1 + u) * prevPow - 1) * curAbsSum
+    AbsNonNeg(x);
+    NonNegMul(prevPow - 1.0, 1.0 + u);
+    NonNegMul((prevPow - 1.0) * (1.0 + u), absX);
+    assert b1 + b2 <= ((1.0 + u) * prevPow - 1.0) * curAbsSum;
+  }
+
+  // Theorem (Higham IEEE-754 Recursive Summation Bound):
+  // For any k floating-point additions with |eps[i]| <= u (e.g. u = 2^-53 for IEEE-754 f64):
+  //   |fl_sum(xs) - exact_sum(xs)| <= ((1 + u)^k - 1) * sum(|xs[i]|).
+  // For FenwickQuery on N points, k <= floor(log2(N)) + 1, yielding a logarithmic rounding bound!
+  lemma HighamRecursiveSumErrorBound(xs: seq<real>, eps: seq<real>, u: real, len: nat)
+    requires len <= |xs| && len <= |eps| && u >= 0.0
+    requires forall i :: 0 <= i < len ==> Abs(eps[i]) <= u
+    ensures Abs(RoundedSum(xs, eps, len) - ExactSum(xs, len))
+            <= (PowReal(1.0 + u, len) - 1.0) * AbsSum(xs, len)
+  {
+    if len == 0 {
+      AbsZero();
+    } else {
+      HighamRecursiveSumErrorBound(xs, eps, u, len - 1);
+      AbsSumNonNeg(xs, len - 1);
+      ExactSumAbsBound(xs, len - 1);
+      PowRealAtLeastOne(1.0 + u, len - 1);
+      HighamStepHelper(
+        RoundedSum(xs, eps, len - 1),
+        ExactSum(xs, len - 1),
+        xs[len - 1],
+        eps[len - 1],
+        AbsSum(xs, len - 1),
+        Abs(xs[len - 1]),
+        PowReal(1.0 + u, len - 1),
+        u
+      );
+    }
+  }
+
+  lemma PowRealAtLeastOne(base: real, exp: nat)
+    requires base >= 1.0
+    ensures PowReal(base, exp) >= 1.0
+  {
+    if exp > 0 {
+      PowRealAtLeastOne(base, exp - 1);
+      NonNegMul(base - 1.0, PowReal(base, exp - 1));
+    }
+  }
 }

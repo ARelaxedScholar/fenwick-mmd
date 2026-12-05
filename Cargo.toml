@@ -26,3 +26,6 @@ python = ["dep:pyo3"]
 [package.metadata.docs.rs]
 all-features = false
 rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
