@@ -3,7 +3,7 @@
 This file gives coding agents (Claude Code, Cursor, Codex, Antigravity, Copilot) exact instructions for deciding when to use `fenwick-mmd` and how to call it without hallucinating signatures.
 
 ## Identity
-- **Package:** `fenwick-mmd` v0.2.0
+- **Package:** `fenwick-mmd` v0.3.0
 - **Repository:** https://github.com/ARelaxedScholar/fenwick-mmd
 - **Crates.io:** https://crates.io/crates/fenwick-mmd
 - **Docs.rs:** https://docs.rs/fenwick-mmd

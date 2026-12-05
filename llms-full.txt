@@ -1,4 +1,4 @@
-# fenwick-mmd v0.2.0 - Complete Agent Context
+# fenwick-mmd v0.3.0 - Complete Agent Context
 
 
 ---
@@ -16,26 +16,27 @@ Implements the compressed multidimensional Fenwick tree algorithm, orthantwise s
 
 - **Exact sub-quadratic MMD** ($O(2^{d-1} N \log^{(d-1) \vee 1} N)$ time, $O(2^{d-1} N \log^{(d-2) \vee 0} N)$ memory) for **Laplace** and **half-integer Matérn** ($\nu = 3/2, 5/2$) product kernels using compressed multidimensional Fenwick trees and auxiliary rank flips.
 - **Near-exact sub-quadratic MMD** for **Gaussian** product kernels via the exponentially convergent trapezoidal rule (Lemma 2 & Lemma 3 of arXiv:2612.05470) with explicit uniform error bound $\delta$.
+- **Direct dense-rank 2D Fenwick fast path & deterministic parallel permutations (`v0.3.0`):** In 2D (`dim == 2`, including 2D PCA-MMD), indexes directly into flat dense-rank Fenwick arrays with zero binary searches, and parallelizes permutation sweeps across all CPU cores via `std::thread::scope` (zero external dependencies, bit-for-bit identical to single-threaded execution).
 - **Multi-channel compressed Fenwick trees (`v0.2.0`):** For multi-term kernels (Matérn 3/2, Matérn 5/2, Gaussian), all $R$ orthantwise separable channels are stored contiguously per Fenwick node and updated/queried in a single tree traversal, with 1D factor evaluations precomputed once per point (inspired by the multi-channel topology design note in Choi, Pandey, & Sarkar 2026).
 - **Zero-allocation permutation reuse:** Pre-sorts the pooled sample $\mathbf{Z} = \mathbf{X} \cup \mathbf{Y}$ once, computes $K_{ZZ}$ once, and resets the pre-built compressed Fenwick trees in-place across all $B$ permutations.
 - **High-dimensional & adaptive extensions:** Sample-splitting **PCA-MMD** (Algorithm 7) for latent low-dimensional signals and **multi-bandwidth aggregated MMD** for unknown smoothness.
 - **Zero unsafe Rust, zero external math/BLAS dependencies, full Python parity.**
 
-## Benchmarks (CPU, Release Build, `v0.2.0`)
+## Benchmarks (CPU, Release Build, `v0.3.0`)
 
-Exact $O(N^2)$ quadratic MMD vs. `fenwick-mmd` multi-channel compressed Fenwick sweep:
+Exact $O(N^2)$ quadratic MMD vs. `fenwick-mmd`:
 
 | Kernel | Dim | $n = m$ ($N$) | Exact $O(N^2)$ | `fenwick-mmd` | Speedup | Abs Error |
 |---|---:|---:|---:|---:|---:|---:|
-| Laplace | 1 | 5,000 (10,000) | 1205.16 ms | 7.84 ms | **153.6x** | `4.40e-14` |
-| Laplace | 2 | 2,000 (4,000) | 350.78 ms | 7.35 ms | **47.7x** | `3.33e-16` |
-| Laplace | 2 | 5,000 (10,000) | 2366.13 ms | 39.18 ms | **60.4x** | `4.66e-15` |
-| Matérn 3/2 | 2 | 2,000 (4,000) | 381.88 ms | 19.25 ms | **19.8x** | `1.67e-14` |
-| Matérn 5/2 | 2 | 2,000 (4,000) | 437.40 ms | 19.46 ms | **22.5x** | `1.14e-14` |
-| Gaussian (`1e-2`) | 2 | 2,000 (4,000) | 360.98 ms | 64.00 ms | **5.6x** | `1.51e-6` |
-| Gaussian (`1e-4`) | 2 | 2,000 (4,000) | 362.74 ms | 202.08 ms | **1.8x** | `3.52e-9` |
+| Laplace | 1 | 5,000 (10,000) | 333.81 ms | 1.74 ms | **191.8x** | `4.40e-14` |
+| Laplace | 2 | 2,000 (4,000) | 121.04 ms | 2.33 ms | **51.9x** | `3.33e-16` |
+| Laplace | 2 | 5,000 (10,000) | 632.42 ms | 4.57 ms | **138.5x** | `4.66e-15` |
+| Matérn 3/2 | 2 | 2,000 (4,000) | 98.86 ms | 1.85 ms | **53.4x** | `1.67e-14` |
+| Matérn 5/2 | 2 | 2,000 (4,000) | 102.04 ms | 2.58 ms | **39.6x** | `1.14e-14` |
+| Gaussian (`1e-2`) | 2 | 2,000 (4,000) | 96.86 ms | 11.29 ms | **8.6x** | `1.51e-6` |
+| Gaussian (`1e-4`) | 2 | 2,000 (4,000) | 95.25 ms | 34.82 ms | **2.7x** | `3.52e-9` |
 
-Full $B = 99$ permutation tests at $n = m = 2000$ ($N = 4000$, 2D): **255.2 ms** (Laplace), **373.8 ms** (Matérn 3/2).
+Full $B = 99$ permutation tests at $n = m = 2000$ ($N = 4000$, 2D, deterministic parallel): **8.6 ms** (Laplace), **14.8 ms** (Matérn 3/2).
 
 ## Formal Verification (`spec/invariants.dfy`)
 
@@ -87,7 +88,7 @@ Dual-licensed under MIT or Apache-2.0.
 This file gives coding agents (Claude Code, Cursor, Codex, Antigravity, Copilot) exact instructions for deciding when to use `fenwick-mmd` and how to call it without hallucinating signatures.
 
 ## Identity
-- **Package:** `fenwick-mmd` v0.2.0
+- **Package:** `fenwick-mmd` v0.3.0
 - **Repository:** https://github.com/ARelaxedScholar/fenwick-mmd
 - **Crates.io:** https://crates.io/crates/fenwick-mmd
 - **Docs.rs:** https://docs.rs/fenwick-mmd
@@ -160,5 +161,5 @@ __all__ = [
     "pca_mmd_test",
     "permutation_test",
 ]
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 ```

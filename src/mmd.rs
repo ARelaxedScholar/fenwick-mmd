@@ -3,7 +3,7 @@
 //!
 //! Reference: Choi, Pandey, & Sarkar (2026), arXiv:2612.05470.
 
-use crate::fenwick::{CompressedFenwick, MultiChannelFenwick};
+use crate::fenwick::{lowbit, CompressedFenwick, MultiChannelFenwick};
 use crate::kernels::{ProductKernel, PsTerm1D};
 
 /// Error type for invalid inputs.
@@ -181,8 +181,10 @@ fn cartesian_tuples(counts: &[usize]) -> Vec<Vec<usize>> {
     result
 }
 
-/// Precomputed workspace over a pooled sample `Z` sorted by coordinate 0,
-/// enabling zero-allocation, zero-transcendental sweeps over any subset mask (for fast permutations).
+/// Immutable precomputed plan over a pooled sample `Z` sorted by coordinate 0.
+///
+/// Safe to share across threads (`&PooledFenwickPlan`) during parallel permutation sweeps;
+/// each worker thread allocates a single reusable [`SweepWorkspace`].
 struct PooledFenwickPlan {
     n_total: usize,
     dim: usize,
@@ -190,9 +192,7 @@ struct PooledFenwickPlan {
     /// For `dim == 1`: precomputed `(f_1d, g_1d)` laid out as `i * channels + c`.
     f_1d: Vec<f64>,
     g_1d: Vec<f64>,
-    /// Reusable scratch buffer for `dim == 1` prefix sums or `dim >= 2` multi-channel queries.
-    scratch: Vec<f64>,
-    /// Per-orthant (`0..(1 << (d - 1))`) precomputed auxiliary ranks, query bounds, factor tables, and tree.
+    /// Per-orthant (`0..(1 << (d - 1))`) immutable ranks, bounds, factor tables, and tree template.
     orthants: Vec<OrthantPlan>,
     /// True if max exponent would overflow `f64`, triggering safe exact fallback.
     overflow_fallback: bool,
@@ -200,25 +200,72 @@ struct PooledFenwickPlan {
     raw_sorted: Vec<Vec<f64>>,
 }
 
-enum OrthantTree {
-    Scalar(CompressedFenwick),
-    Multi(MultiChannelFenwick),
+#[derive(Clone)]
+enum OrthantTreeTemplate {
+    /// Direct dense-rank 1D Fenwick array for `dim == 2` (zero binary searches).
+    Direct1DScalar { max_rank: usize },
+    Direct1DMulti { max_rank: usize, channels: usize },
+    /// General compressed `(d - 1)`-dimensional Fenwick tree for `dim >= 3`.
+    CompressedScalar(CompressedFenwick),
+    CompressedMulti(MultiChannelFenwick),
+}
+
+enum OrthantWorkspace {
+    Direct1DScalar(Vec<f64>),
+    Direct1DMulti { bit: Vec<f64>, channels: usize },
+    CompressedScalar(CompressedFenwick),
+    CompressedMulti(MultiChannelFenwick),
+}
+
+impl OrthantTreeTemplate {
+    fn instantiate(&self) -> OrthantWorkspace {
+        match self {
+            Self::Direct1DScalar { max_rank } => {
+                OrthantWorkspace::Direct1DScalar(vec![0.0; max_rank + 1])
+            }
+            Self::Direct1DMulti { max_rank, channels } => OrthantWorkspace::Direct1DMulti {
+                bit: vec![0.0; (max_rank + 1) * channels],
+                channels: *channels,
+            },
+            Self::CompressedScalar(t) => OrthantWorkspace::CompressedScalar(t.clone()),
+            Self::CompressedMulti(t) => OrthantWorkspace::CompressedMulti(t.clone()),
+        }
+    }
+}
+
+struct SweepWorkspace {
+    scratch: Vec<f64>,
+    orthant_trees: Vec<OrthantWorkspace>,
 }
 
 struct OrthantPlan {
-    /// Auxiliary ranks `rho[i]` of length `d - 1` for each point `i = 0..n_total`.
+    /// Flat 1D ranks/bounds for `dim == 2` (direct array indexing, no per-point `Vec` indirection).
+    rho_1d: Vec<usize>,
+    bound_1d: Vec<usize>,
+    /// Multi-dimensional auxiliary ranks `rho[i]` (length `d - 1`) for `dim >= 3`.
     rho: Vec<Vec<usize>>,
-    /// Query bounds `bound[i]` of length `d - 1` for each point `i = 0..n_total`.
+    /// Multi-dimensional query bounds `bound[i]` (length `d - 1`) for `dim >= 3`.
     bound: Vec<Vec<usize>>,
     /// Precomputed `f_s(z_i)` for all `channels`, laid out as `i * channels + c`.
     f_table: Vec<f64>,
     /// Precomputed `g_s(z_i)` for all `channels`, laid out as `i * channels + c`.
     g_table: Vec<f64>,
-    /// Prebuilt compressed `(d - 1)`-dimensional Fenwick tree (scalar for R=1, multi-channel for R>1).
-    tree: OrthantTree,
+    /// Template for per-thread mutable Fenwick workspace.
+    tree_template: OrthantTreeTemplate,
 }
 
 impl PooledFenwickPlan {
+    fn new_workspace(&self) -> SweepWorkspace {
+        SweepWorkspace {
+            scratch: vec![0.0; self.channels],
+            orthant_trees: self
+                .orthants
+                .iter()
+                .map(|o| o.tree_template.instantiate())
+                .collect(),
+        }
+    }
+
     /// Build a reusable plan on `points` (sorted by coordinate 0).
     /// Returns `(plan, sorted_indices)` where `sorted_indices[pos]` is the original index in `points`.
     fn build(points: &[Vec<f64>], kernel: &ProductKernel) -> (Self, Vec<usize>) {
@@ -301,7 +348,6 @@ impl PooledFenwickPlan {
             }
         } else if !overflow_fallback && dim >= 2 {
             // Precompute 1D factor evaluations ONCE per point, dimension, and sign
-            // minus_1d[l][i][t] = (f_minus, g_minus), plus_1d[l][i][t] = (f_plus, g_plus)
             let mut minus_1d: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(dim);
             let mut plus_1d: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(dim);
             for (l, terms) in terms_per_dim.iter().enumerate() {
@@ -334,28 +380,6 @@ impl PooledFenwickPlan {
             let num_orthants = 1usize << (dim - 1);
             orthants.reserve(num_orthants);
             for sign_mask in 0..num_orthants {
-                let mut rho = Vec::with_capacity(n_total);
-                let mut bound = Vec::with_capacity(n_total);
-                for i in 0..n_total {
-                    let mut r_vec = Vec::with_capacity(dim - 1);
-                    let mut b_vec = Vec::with_capacity(dim - 1);
-                    for (j, col_ranks) in ranks_per_dim.iter().enumerate() {
-                        let r = col_ranks[i];
-                        let is_plus = ((sign_mask >> j) & 1) == 1;
-                        if is_plus {
-                            let aux = n_total - r + 1;
-                            r_vec.push(aux);
-                            b_vec.push(aux - 1);
-                        } else {
-                            r_vec.push(r);
-                            b_vec.push(r);
-                        }
-                    }
-                    rho.push(r_vec);
-                    bound.push(b_vec);
-                }
-
-                // Precompute orthant factor tables (flat n_total * channels)
                 let mut f_table = Vec::with_capacity(n_total * channels);
                 let mut g_table = Vec::with_capacity(n_total * channels);
                 for i in 0..n_total {
@@ -376,18 +400,83 @@ impl PooledFenwickPlan {
                     }
                 }
 
-                let tree = if channels == 1 {
-                    OrthantTree::Scalar(CompressedFenwick::build(&rho, dim - 1))
+                if dim == 2 {
+                    // Direct dense-rank 1D Fenwick fast path (zero binary searches)
+                    let col_ranks = &ranks_per_dim[0];
+                    let max_r = col_ranks.iter().copied().max().unwrap_or(1);
+                    let is_plus = (sign_mask & 1) == 1;
+                    let mut rho_1d = Vec::with_capacity(n_total);
+                    let mut bound_1d = Vec::with_capacity(n_total);
+                    for &r in col_ranks {
+                        if is_plus {
+                            let aux = max_r - r + 1;
+                            rho_1d.push(aux);
+                            bound_1d.push(aux - 1);
+                        } else {
+                            rho_1d.push(r);
+                            bound_1d.push(r);
+                        }
+                    }
+                    let tree_template = if channels == 1 {
+                        OrthantTreeTemplate::Direct1DScalar { max_rank: max_r }
+                    } else {
+                        OrthantTreeTemplate::Direct1DMulti {
+                            max_rank: max_r,
+                            channels,
+                        }
+                    };
+                    orthants.push(OrthantPlan {
+                        rho_1d,
+                        bound_1d,
+                        rho: Vec::new(),
+                        bound: Vec::new(),
+                        f_table,
+                        g_table,
+                        tree_template,
+                    });
                 } else {
-                    OrthantTree::Multi(MultiChannelFenwick::build(&rho, dim - 1, channels))
-                };
-                orthants.push(OrthantPlan {
-                    rho,
-                    bound,
-                    f_table,
-                    g_table,
-                    tree,
-                });
+                    let mut rho = Vec::with_capacity(n_total);
+                    let mut bound = Vec::with_capacity(n_total);
+                    for i in 0..n_total {
+                        let mut r_vec = Vec::with_capacity(dim - 1);
+                        let mut b_vec = Vec::with_capacity(dim - 1);
+                        for (j, col_ranks) in ranks_per_dim.iter().enumerate() {
+                            let r = col_ranks[i];
+                            let is_plus = ((sign_mask >> j) & 1) == 1;
+                            if is_plus {
+                                let aux = n_total - r + 1;
+                                r_vec.push(aux);
+                                b_vec.push(aux - 1);
+                            } else {
+                                r_vec.push(r);
+                                b_vec.push(r);
+                            }
+                        }
+                        rho.push(r_vec);
+                        bound.push(b_vec);
+                    }
+                    let tree_template = if channels == 1 {
+                        OrthantTreeTemplate::CompressedScalar(CompressedFenwick::build(
+                            &rho,
+                            dim - 1,
+                        ))
+                    } else {
+                        OrthantTreeTemplate::CompressedMulti(MultiChannelFenwick::build(
+                            &rho,
+                            dim - 1,
+                            channels,
+                        ))
+                    };
+                    orthants.push(OrthantPlan {
+                        rho_1d: Vec::new(),
+                        bound_1d: Vec::new(),
+                        rho,
+                        bound,
+                        f_table,
+                        g_table,
+                        tree_template,
+                    });
+                }
             }
         }
 
@@ -398,7 +487,6 @@ impl PooledFenwickPlan {
                 channels,
                 f_1d,
                 g_1d,
-                scratch: vec![0.0; channels],
                 orthants,
                 overflow_fallback,
                 raw_sorted,
@@ -407,8 +495,14 @@ impl PooledFenwickPlan {
         )
     }
 
-    /// Compute the lower-triangular sum $\sum_{j < i, \text{mask}(i), \text{mask}(j)} \tilde{k}(z_i, z_j)$.
-    fn lower_triangular_sum_masked<F>(&mut self, kernel: &ProductKernel, include: F) -> f64
+    /// Compute the lower-triangular sum $\sum_{j < i, \text{mask}(i), \text{mask}(j)} \tilde{k}(z_i, z_j)$
+    /// using a thread-local [`SweepWorkspace`].
+    fn lower_triangular_sum_masked<F>(
+        &self,
+        ws: &mut SweepWorkspace,
+        kernel: &ProductKernel,
+        include: F,
+    ) -> f64
     where
         F: Fn(usize) -> bool,
     {
@@ -437,7 +531,7 @@ impl PooledFenwickPlan {
                     prefix_g += self.g_1d[i];
                 }
             } else {
-                self.scratch.fill(0.0);
+                ws.scratch.fill(0.0);
                 for i in 0..self.n_total {
                     if !include(i) {
                         continue;
@@ -448,7 +542,7 @@ impl PooledFenwickPlan {
                     for ((&fv, &gv), pg) in f_slice
                         .iter()
                         .zip(g_slice.iter())
-                        .zip(self.scratch.iter_mut())
+                        .zip(ws.scratch.iter_mut())
                     {
                         total += fv * (*pg);
                         *pg += gv;
@@ -459,9 +553,64 @@ impl PooledFenwickPlan {
         }
 
         let mut total = 0.0;
-        for orthant in &mut self.orthants {
-            match &mut orthant.tree {
-                OrthantTree::Scalar(tree) => {
+        for (orthant, tree_ws) in self.orthants.iter().zip(ws.orthant_trees.iter_mut()) {
+            match tree_ws {
+                OrthantWorkspace::Direct1DScalar(bit) => {
+                    bit.fill(0.0);
+                    let m = bit.len() - 1;
+                    for i in 0..self.n_total {
+                        if !include(i) {
+                            continue;
+                        }
+                        let mut prefix = 0.0;
+                        let mut q = orthant.bound_1d[i];
+                        while q > 0 {
+                            prefix += bit[q];
+                            q -= lowbit(q);
+                        }
+                        total += orthant.f_table[i] * prefix;
+                        let gv = orthant.g_table[i];
+                        let mut u = orthant.rho_1d[i];
+                        while u <= m {
+                            bit[u] += gv;
+                            u += lowbit(u);
+                        }
+                    }
+                }
+                OrthantWorkspace::Direct1DMulti { bit, channels } => {
+                    bit.fill(0.0);
+                    let ch = *channels;
+                    let m = bit.len() / ch - 1;
+                    for i in 0..self.n_total {
+                        if !include(i) {
+                            continue;
+                        }
+                        ws.scratch.fill(0.0);
+                        let mut q = orthant.bound_1d[i];
+                        while q > 0 {
+                            let slot = &bit[q * ch..q * ch + ch];
+                            for (dst, &sv) in ws.scratch.iter_mut().zip(slot.iter()) {
+                                *dst += sv;
+                            }
+                            q -= lowbit(q);
+                        }
+                        let base = i * ch;
+                        let f_slice = &orthant.f_table[base..base + ch];
+                        let g_slice = &orthant.g_table[base..base + ch];
+                        for (&fv, &pv) in f_slice.iter().zip(ws.scratch.iter()) {
+                            total += fv * pv;
+                        }
+                        let mut u = orthant.rho_1d[i];
+                        while u <= m {
+                            let slot = &mut bit[u * ch..u * ch + ch];
+                            for (dst, &gv) in slot.iter_mut().zip(g_slice.iter()) {
+                                *dst += gv;
+                            }
+                            u += lowbit(u);
+                        }
+                    }
+                }
+                OrthantWorkspace::CompressedScalar(tree) => {
                     tree.reset();
                     for i in 0..self.n_total {
                         if !include(i) {
@@ -472,18 +621,18 @@ impl PooledFenwickPlan {
                         tree.update(&orthant.rho[i], orthant.g_table[i]);
                     }
                 }
-                OrthantTree::Multi(tree) => {
+                OrthantWorkspace::CompressedMulti(tree) => {
                     tree.reset();
                     for i in 0..self.n_total {
                         if !include(i) {
                             continue;
                         }
-                        self.scratch.fill(0.0);
-                        tree.query_add(&orthant.bound[i], &mut self.scratch);
+                        ws.scratch.fill(0.0);
+                        tree.query_add(&orthant.bound[i], &mut ws.scratch);
                         let base = i * c;
                         let f_slice = &orthant.f_table[base..base + c];
                         let g_slice = &orthant.g_table[base..base + c];
-                        for (&fv, &pv) in f_slice.iter().zip(self.scratch.iter()) {
+                        for (&fv, &pv) in f_slice.iter().zip(ws.scratch.iter()) {
                             total += fv * pv;
                         }
                         tree.update(&orthant.rho[i], g_slice);
@@ -515,8 +664,9 @@ pub fn fast_lower_triangular_sum(
     if points.len() < 2 {
         return Ok(0.0);
     }
-    let (mut plan, _) = PooledFenwickPlan::build(points, kernel);
-    Ok(plan.lower_triangular_sum_masked(kernel, |_| true))
+    let (plan, _) = PooledFenwickPlan::build(points, kernel);
+    let mut ws = plan.new_workspace();
+    Ok(plan.lower_triangular_sum_masked(&mut ws, kernel, |_| true))
 }
 
 /// Compute unbiased $\widehat{\mathrm{MMD}}^2(X, Y; \tilde{k})$ in sub-quadratic time
@@ -533,12 +683,13 @@ pub fn mmd_squared_fast(
     pooled.extend_from_slice(x);
     pooled.extend_from_slice(y);
 
-    let (mut plan, sorted_indices) = PooledFenwickPlan::build(&pooled, kernel);
+    let (plan, sorted_indices) = PooledFenwickPlan::build(&pooled, kernel);
     let is_x: Vec<bool> = sorted_indices.iter().map(|&idx| idx < n).collect();
+    let mut ws = plan.new_workspace();
 
-    let k_zz = plan.lower_triangular_sum_masked(kernel, |_| true);
-    let k_xx = plan.lower_triangular_sum_masked(kernel, |i| is_x[i]);
-    let k_yy = plan.lower_triangular_sum_masked(kernel, |i| !is_x[i]);
+    let k_zz = plan.lower_triangular_sum_masked(&mut ws, kernel, |_| true);
+    let k_xx = plan.lower_triangular_sum_masked(&mut ws, kernel, |i| is_x[i]);
+    let k_yy = plan.lower_triangular_sum_masked(&mut ws, kernel, |i| !is_x[i]);
 
     Ok(mmd_from_lower_tri(n, m, k_xx, k_yy, k_zz))
 }
@@ -616,29 +767,66 @@ pub fn permutation_test(
     pooled.extend_from_slice(x);
     pooled.extend_from_slice(y);
 
-    let (mut plan, sorted_indices) = PooledFenwickPlan::build(&pooled, kernel);
+    let (plan, sorted_indices) = PooledFenwickPlan::build(&pooled, kernel);
     let is_x_obs: Vec<bool> = sorted_indices.iter().map(|&idx| idx < n).collect();
 
     // K_ZZ is permutation-invariant: compute once!
-    let k_zz = plan.lower_triangular_sum_masked(kernel, |_| true);
-    let k_xx_obs = plan.lower_triangular_sum_masked(kernel, |i| is_x_obs[i]);
-    let k_yy_obs = plan.lower_triangular_sum_masked(kernel, |i| !is_x_obs[i]);
+    let mut obs_ws = plan.new_workspace();
+    let k_zz = plan.lower_triangular_sum_masked(&mut obs_ws, kernel, |_| true);
+    let k_xx_obs = plan.lower_triangular_sum_masked(&mut obs_ws, kernel, |i| is_x_obs[i]);
+    let k_yy_obs = plan.lower_triangular_sum_masked(&mut obs_ws, kernel, |i| !is_x_obs[i]);
     let t_obs = mmd_from_lower_tri(n, m, k_xx_obs, k_yy_obs, k_zz);
+
+    // Pre-generate deterministic label masks so parallel execution is bit-for-bit identical
+    let mut rng = Rng::from_seed(seed);
+    let mut base_labels: Vec<bool> = Vec::with_capacity(total);
+    base_labels.resize(n, true);
+    base_labels.resize(total, false);
+
+    let mut perm_masks: Vec<Vec<bool>> = Vec::with_capacity(num_permutations);
+    for _ in 0..num_permutations {
+        rng.shuffle(&mut base_labels);
+        perm_masks.push(base_labels.clone());
+    }
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(num_permutations);
+
+    let mut perm_stats = vec![0.0_f64; num_permutations];
+    if num_threads <= 1 || num_permutations < 8 {
+        for (slot, mask) in perm_stats.iter_mut().zip(perm_masks.iter()) {
+            let k_xx = plan.lower_triangular_sum_masked(&mut obs_ws, kernel, |i| mask[i]);
+            let k_yy = plan.lower_triangular_sum_masked(&mut obs_ws, kernel, |i| !mask[i]);
+            *slot = mmd_from_lower_tri(n, m, k_xx, k_yy, k_zz);
+        }
+    } else {
+        let chunk_size = num_permutations.div_ceil(num_threads);
+        let plan_ref = &plan;
+        std::thread::scope(|s| {
+            for (stat_chunk, mask_chunk) in perm_stats
+                .chunks_mut(chunk_size)
+                .zip(perm_masks.chunks(chunk_size))
+            {
+                s.spawn(move || {
+                    let mut ws = plan_ref.new_workspace();
+                    for (slot, mask) in stat_chunk.iter_mut().zip(mask_chunk.iter()) {
+                        let k_xx =
+                            plan_ref.lower_triangular_sum_masked(&mut ws, kernel, |i| mask[i]);
+                        let k_yy =
+                            plan_ref.lower_triangular_sum_masked(&mut ws, kernel, |i| !mask[i]);
+                        *slot = mmd_from_lower_tri(n, m, k_xx, k_yy, k_zz);
+                    }
+                });
+            }
+        });
+    }
 
     let mut all_stats = Vec::with_capacity(num_permutations + 1);
     all_stats.push(t_obs);
-
-    let mut rng = Rng::from_seed(seed);
-    let mut labels: Vec<bool> = Vec::with_capacity(total);
-    labels.resize(n, true);
-    labels.resize(total, false);
-
     let mut ge_count = 0usize;
-    for _ in 0..num_permutations {
-        rng.shuffle(&mut labels);
-        let k_xx = plan.lower_triangular_sum_masked(kernel, |i| labels[i]);
-        let k_yy = plan.lower_triangular_sum_masked(kernel, |i| !labels[i]);
-        let t_b = mmd_from_lower_tri(n, m, k_xx, k_yy, k_zz);
+    for t_b in perm_stats {
         if t_b >= t_obs {
             ge_count += 1;
         }
