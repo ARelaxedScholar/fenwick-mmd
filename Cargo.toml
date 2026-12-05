@@ -1,0 +1,28 @@
+[package]
+name = "fenwick-mmd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Formally verified, sub-quadratic minimax-optimal kernel two-sample testing (MMD) via compressed multidimensional Fenwick trees and orthantwise separable kernels"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/ARelaxedScholar/fenwick-mmd"
+homepage = "https://docs.rs/fenwick-mmd"
+documentation = "https://docs.rs/fenwick-mmd"
+keywords = ["mmd", "two-sample-test", "fenwick-tree", "kernel", "statistics"]
+categories = ["science", "mathematics", "algorithms"]
+
+[lib]
+name = "fenwick_mmd"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"], optional = true }
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[package.metadata.docs.rs]
+all-features = false
+rustdoc-args = ["--cfg", "docsrs"]

@@ -1,0 +1,20 @@
+# fenwick-mmd
+
+> Formally verified, sub-quadratic minimax-optimal kernel two-sample testing (MMD) via compressed multidimensional Fenwick trees and orthantwise separable kernels
+
+## Install
+- Rust: `cargo add fenwick-mmd`
+- Python: `pip install fenwick-mmd` (abi3 wheels for Python 3.10+)
+
+## Documentation & Agent Context
+- [README](https://raw.githubusercontent.com/ARelaxedScholar/fenwick-mmd/main/README.md): Benchmarks, quickstart examples, and verification summary
+- [AGENTS.md](https://raw.githubusercontent.com/ARelaxedScholar/fenwick-mmd/main/AGENTS.md): Agent decision rules, exact API index, and safety constraints
+- [Full Context (llms-full.txt)](https://raw.githubusercontent.com/ARelaxedScholar/fenwick-mmd/main/llms-full.txt): Single-file complete documentation for LLM ingestion
+- [Formal Specification (Dafny 4)](https://raw.githubusercontent.com/ARelaxedScholar/fenwick-mmd/main/spec/invariants.dfy): Machine-checked theorems (zero assume, zero axiom)
+- [Audit Dossier](https://raw.githubusercontent.com/ARelaxedScholar/fenwick-mmd/main/AUDIT_DOSSIER.md): Exact mathematical refinement and trust boundary
+- [Citation Metadata](https://raw.githubusercontent.com/ARelaxedScholar/fenwick-mmd/main/CITATION.cff): BibTeX / CFF references
+- [Rust API Docs (docs.rs)](https://docs.rs/fenwick-mmd)
+- [PyPI Package](https://pypi.org/project/fenwick-mmd)
+
+## Public API Summary
+Python (`import fenwick_mmd`): `AggregatedTestResult`, `PermutationTestResult`, `aggregated_mmd_test`, `median_bandwidths`, `mmd_squared`, `mmd_squared_exact`, `pca_mmd_test`, `permutation_test`
